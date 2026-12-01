@@ -155,9 +155,16 @@ fn handle_gated(server: &mut figcraft_mcp::Server, own: &mut Remote, gate: &Gate
     {
         let (tx, rx) = channel();
         (gate.sink)(ChatEvent::Permission { id: call_id.clone(), name: name.clone(), args: args.clone(), reason: reason.clone(), reply: tx });
-        if !rx.recv_timeout(Duration::from_secs(600)).unwrap_or(false) {
-            (gate.sink)(ChatEvent::ToolEnd { id: call_id, name: name.clone(), ok: false, title: name, text: "Denied by the user".into() });
-            return refuse(format!("Not run: the user denied this action ({reason})"));
+        match crate::session::wait_for_allow(&rx, &gate.cancel) {
+            crate::session::Allow::Yes => {}
+            crate::session::Allow::No => {
+                (gate.sink)(ChatEvent::ToolEnd { id: call_id, name: name.clone(), ok: false, title: name, text: "Denied by the user".into() });
+                return refuse(format!("Not run: the user denied this action ({reason})"));
+            }
+            crate::session::Allow::Stopped => {
+                (gate.sink)(ChatEvent::ToolEnd { id: call_id, name: name.clone(), ok: false, title: name, text: "Stopped by the user".into() });
+                return refuse("Not run: the user stopped the agent".into());
+            }
         }
         // Stop may have come while the Allow was waiting.
         if gate.cancel.load(Ordering::Relaxed) {
@@ -445,9 +452,13 @@ mod tests {
 
     #[test]
     fn an_endless_header_is_refused_before_it_is_all_read() {
-        let raw = format!("POST /mcp HTTP/1.1\r\nX-Long: {}", "a".repeat(MAX_HEADERS * 2));
-        let mut reader = BufReader::new(raw.as_bytes());
+        let raw = format!("POST /mcp HTTP/1.1\r\nX-Long: {}", "a".repeat(MAX_HEADERS * 4));
+        let mut source = std::io::Cursor::new(raw.as_bytes());
+        let mut reader = BufReader::with_capacity(1024, &mut source);
         assert_eq!(read_request(&mut reader).err(), Some(431));
+        drop(reader);
+        // Refused once the limit was passed: most of the line was never read off the socket.
+        assert!((source.position() as usize) < MAX_HEADERS * 2, "read {} bytes", source.position());
     }
 
     #[test]

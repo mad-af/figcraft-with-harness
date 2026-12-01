@@ -692,7 +692,8 @@ pub fn call(b: &mut dyn figcraft_mcp::Backend, args: &Value) -> (String, bool) {
 }
 
 fn run(b: &mut dyn figcraft_mcp::Backend, args: &Value) -> Result<String, String> {
-    let doc = front_document(b);
+    // Every read and the write go to one file; without knowing which, nothing is done.
+    let doc = Some(front_document(b).ok_or("can't tell which file is open; bring the file to the front and try again")?);
     let (page, guidelines) = find(b, doc)?;
     let vars = exec(b, doc, "variable.list", json!({}))?;
     let styles = exec(b, doc, "style.list", json!({}))?;
@@ -747,10 +748,13 @@ fn run(b: &mut dyn figcraft_mcp::Backend, args: &Value) -> Result<String, String
             "props": {"width": 480, "textAutoResize": "height", "fontSize": 14, "lineHeight": 22}}}),
     });
     exec(b, doc, "command.batch", json!({"label": "Design system", "commands": steps}))?;
-    let (page, _) = find(b, doc)?;
-    let page = page.ok_or("the design system page is missing after it was made")?;
+    // The file has changed now: a page id that can't be read back is not a failed write.
+    let page = match find(b, doc) {
+        Ok((Some(id), _)) => format!("page {id}"),
+        _ => "made, but its id could not be read back (list the pages to find it)".to_string(),
+    };
     Ok(format!(
-        "'{PAGE}' is page {page} (first in the file), with {made} new variables and styles: {PRIMITIVES} (colour ramps 50-900), {THEME} (roles, modes {}), {SIZES} (Space/…, Radius/S|M|L|Full, Border/…, Icon/…); text styles Display, Heading 1-3, Body large, Body, Body small, Caption, Label, Code; shadow styles Shadow/S, M, L; design.audit settings from the spec; and a 'Design guidelines' text. Lay out the foundations and base components on that page next (the 'Design system setup' skill).\n{text}",
+        "'{PAGE}' is {page} (first in the file), with {made} new variables and styles: {PRIMITIVES} (colour ramps 50-900), {THEME} (roles, modes {}), {SIZES} (Space/…, Radius/S|M|L|Full, Border/…, Icon/…); text styles Display, Heading 1-3, Body large, Body, Body small, Caption, Label, Code; shadow styles Shadow/S, M, L; design.audit settings from the spec; and a 'Design guidelines' text. Lay out the foundations and base components on that page next (the 'Design system setup' skill).\n{text}",
         spec.modes.names().join(", ")
     ))
 }

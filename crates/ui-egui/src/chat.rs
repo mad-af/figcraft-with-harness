@@ -208,13 +208,17 @@ struct Approval {
 type ReplyForward = (Receiver<ControlReply>, Sender<Result<Value, String>>);
 
 /// A model list being fetched: the provider it belongs to and the thread's answer.
-/// A model list being fetched: the connection's row, what identified it then (a row removed
-/// meanwhile moves the others up), and the answer on its way.
-type ModelFetch = (usize, String, Receiver<Result<Vec<String>, String>>);
+/// A model list being fetched: what identified the connection that asked, and the answer on its
+/// way.
+type ModelFetch = (String, Receiver<Result<Vec<String>, String>>);
 
-/// What identifies a connection for a model list: its kind, address and name.
+/// What identifies a connection for a model list: its kind, address, name and key (as a hash, so
+/// the key itself is never kept here). A list fetched with one key never lands on another.
 fn fetch_identity(p: &Provider) -> String {
-    format!("{:?}|{}|{}", p.kind, p.base_url, p.name)
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    p.api_key.trim().hash(&mut h);
+    format!("{:?}|{}|{}|{:016x}", p.kind, p.base_url, p.name, h.finish())
 }
 
 /// A request as it was sent, so Try again sends it the same way (its images and the instructions
@@ -224,8 +228,14 @@ pub(crate) struct SentRequest {
     text: String,
     hidden: String,
     skills: Vec<String>,
+    layers: Vec<LayerRef>,
     image_names: Vec<String>,
     images: Vec<figcraft_agent::neutral::Image>,
+    variants: u8,
+    /// The conversation it was sent in, and where its request line is, so Try again repeats this
+    /// request and no other.
+    conv: Option<String>,
+    at: usize,
 }
 
 /// An API-key connection being tried: the preset, and the provider with its model list once the
@@ -353,13 +363,11 @@ pub struct Chat {
     /// is on screen again, with whether its last turn failed.
     parked: std::collections::HashMap<String, (Vec<String>, bool)>,
     /// The last turn ended in an error: queued requests wait for the person.
-    pub(crate) turn_failed: bool,
+    pub(crate) queue_held: bool,
     /// New chat was asked for while a turn was running: it opens once that turn is over.
     pending_new_chat: bool,
     /// The last request sent, for Try again.
     last_sent: Option<SentRequest>,
-    /// Try again: the request `send` repeats instead of reading the composer.
-    retry: Option<SentRequest>,
     /// Undo steps the agent's own calls added this turn (minus the ones they undid); anything
     /// else that changed the undo history was the person's.
     agent_steps: i64,
@@ -488,22 +496,29 @@ impl Chat {
             ChatEvent::Usage(u) => self.usage = u,
             ChatEvent::Error(e) => {
                 self.drop_empty_answer();
+                self.fail_running_tools();
                 self.entries.push(Entry::Error(e));
                 self.running = false;
-                self.turn_failed = true;
+                self.queue_held = true;
             }
             ChatEvent::Done { stopped } => {
                 self.running = false;
                 self.drop_empty_answer();
-                // A tool still marked running when the turn ended did not finish.
-                for e in &mut self.entries {
-                    if let Entry::Tool { state: s @ ToolState::Running, .. } = e {
-                        *s = ToolState::Failed;
-                    }
-                }
+                self.fail_running_tools();
                 if stopped {
                     self.note(tr("Stopped."));
+                    // Stop holds the queue too: what was queued waits for the person's next request.
+                    self.queue_held = true;
                 }
+            }
+        }
+    }
+
+    /// A tool still marked running when the turn ended did not finish.
+    fn fail_running_tools(&mut self) {
+        for e in &mut self.entries {
+            if let Entry::Tool { state: s @ ToolState::Running, .. } = e {
+                *s = ToolState::Failed;
             }
         }
     }
@@ -709,8 +724,27 @@ impl Chat {
         self.past = found.into_iter().map(|(_, p)| p).collect();
     }
 
+    /// Keep this conversation's queued requests for when it is on screen again.
+    fn park_queue(&mut self) {
+        if let Some(conv) = self.conv()
+            && !self.queue.is_empty()
+        {
+            self.parked.insert(conv, (std::mem::take(&mut self.queue), self.queue_held));
+        }
+        self.queue.clear();
+    }
+
+    /// Bring back the queued requests of the conversation now on screen.
+    fn unpark_queue(&mut self) {
+        (self.queue, self.queue_held) = self.conv().and_then(|c| self.parked.remove(&c)).unwrap_or_default();
+    }
+
     /// Forget conversation `key` of this document.
     fn delete_conversation(&mut self, key: &str) {
+        self.parked.remove(key);
+        if self.conv().as_deref() == Some(key) {
+            self.queue.clear();
+        }
         if let Some(dir) = &self.chats_dir {
             for ext in ["ui.json", "context.json"] {
                 let _ = std::fs::remove_file(dir.join(format!("{key}.{ext}")));
@@ -723,7 +757,6 @@ impl Chat {
                 self.switch_conversation(format!("{doc}-{stamp}"));
             }
         }
-        self.parked.remove(key);
         self.past.retain(|p| p.key != key);
     }
 
@@ -759,21 +792,6 @@ impl Chat {
         if let Some(w) = &self.worker {
             let _ = w.set_history(self.context_path());
         }
-    }
-
-    /// Requests queued in the conversation on screen wait for it, not for the next one shown.
-    fn park_queue(&mut self) {
-        if let Some(conv) = self.conv()
-            && !self.queue.is_empty()
-        {
-            self.parked.insert(conv, (std::mem::take(&mut self.queue), self.turn_failed));
-        }
-        self.queue.clear();
-    }
-
-    /// The requests that waited for the conversation now on screen.
-    fn unpark_queue(&mut self) {
-        (self.queue, self.turn_failed) = self.conv().and_then(|c| self.parked.remove(&c)).unwrap_or_default();
     }
 
     /// Keep the conversation on disk (the last 200 lines), beside the agent's own context.
@@ -1048,7 +1066,7 @@ impl Chat {
         self.agent_steps = 0;
         self.agent_doc = self.turn_doc.clone();
         self.mixed = false;
-        self.turn_failed = false;
+        self.queue_held = false;
         self.turn_started = Some(std::time::Instant::now());
         self.usage_before = self.usage;
     }
@@ -1275,12 +1293,12 @@ impl Chat {
                 Err(TryRecvError::Disconnected) => self.trial = None,
             }
         }
-        let Some((index, identity, rx)) = &self.fetching else { return };
-        let index = *index;
+        let Some((identity, rx)) = &self.fetching else { return };
         match rx.try_recv() {
             Ok(Ok(models)) => {
-                // Only to the connection that asked: a row removed meanwhile moved the others.
-                if let Some(p) = self.agents.providers.get_mut(index).filter(|p| fetch_identity(p) == *identity) {
+                // Only to the connection that asked, wherever its row is now, and not after its key
+                // changed; gone, the list is dropped.
+                if let Some(p) = self.agents.providers.iter_mut().find(|p| fetch_identity(p) == *identity) {
                     p.models = models;
                 }
                 self.fetching = None;
@@ -1297,7 +1315,6 @@ impl Chat {
 
     fn fetch_models(&mut self, ctx: &egui::Context) {
         let Some(p) = self.agents.active().cloned() else { return };
-        let index = self.agents.active;
         let identity = fetch_identity(&p);
         let (tx, rx) = channel();
         let ctx = ctx.clone();
@@ -1305,7 +1322,7 @@ impl Chat {
             let _ = tx.send(figcraft_agent::list_models(&p));
             ctx.request_repaint();
         });
-        self.fetching = Some((index, identity, rx));
+        self.fetching = Some((identity, rx));
     }
 
     // ---- Drawing ----------------------------------------------------------------------------
@@ -2812,6 +2829,15 @@ fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
             app.chat.record_step(&app.session);
         }
     }
+    // A worker whose thread ended (a panic included) ends its turn as a failure, before anything
+    // queued could go: its cards close, the conversation is saved, the queue waits.
+    if app.chat.worker.as_ref().is_some_and(|w| !w.alive()) {
+        if app.chat.running {
+            app.chat.apply(ChatEvent::Error(tr("The agent stopped unexpectedly.").to_string()));
+        }
+        app.chat.worker = None;
+        app.chat.bridge = None;
+    }
     app.chat.finish_turn(&app.session);
     if was_running && !app.chat.running {
         app.chat.save_entries();
@@ -2825,7 +2851,7 @@ fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
     }
     // The next queued request goes once the turn is over (not after a failure: the person may want
     // to fix the connection first), and only into the file and conversation it was typed in.
-    if !app.chat.running && !app.chat.turn_failed && !app.chat.queue.is_empty() && document_key(app) == app.chat.doc_key {
+    if !app.chat.running && !app.chat.queue_held && !app.chat.queue.is_empty() && document_key(app) == app.chat.doc_key {
         app.chat.draft = app.chat.queue.remove(0);
         send(app, ctx);
     }
@@ -2849,16 +2875,6 @@ fn prepare(app: &mut FigApp, ui: &mut Ui, ctx: &egui::Context) {
     {
         // Pasting into the composer attaches an image on the clipboard; text pastes as text.
         paste_image(app, ctx, true);
-    }
-
-    // A worker whose thread ended (a panic included) must not leave the panel "working" forever.
-    if app.chat.worker.as_ref().is_some_and(|w| !w.alive()) {
-        if app.chat.running {
-            app.chat.note(tr("The agent stopped unexpectedly."));
-            app.chat.running = false;
-        }
-        app.chat.worker = None;
-        app.chat.bridge = None;
     }
 }
 
@@ -2919,13 +2935,19 @@ fn dispatch(app: &mut FigApp, ctx: &egui::Context, action: Option<Action>) {
             }
         }
         Some(Action::Retry) => {
-            if let Some(request) = app.chat.last_sent.clone() {
-                app.chat.draft = request.text.clone();
-                app.chat.retry = Some(request);
-                send(app, ctx);
-            } else if let Some(text) = app.chat.entries.iter().rev().find_map(|e| if let Entry::User(t) = e { Some(t.clone()) } else { None }) {
-                app.chat.draft = text;
-                send(app, ctx);
+            // The request that failed, as it was sent; the composer stays as the person left it.
+            let last_user = app.chat.entries.iter().rposition(|e| matches!(e, Entry::User(_)));
+            let conv = app.chat.conv();
+            match app.chat.last_sent.clone().filter(|r| r.conv == conv && Some(r.at) == last_user) {
+                Some(request) => dispatch_request(app, ctx, request),
+                // A request from an earlier session: its images and instructions are gone, so it is
+                // put back in the composer to look over, not sent as something else.
+                None => {
+                    if let Some(Entry::User(text)) = last_user.and_then(|i| app.chat.entries.get(i)) {
+                        app.chat.draft = text.clone();
+                        app.chat.focus_composer = true;
+                    }
+                }
             }
         }
         Some(Action::Unqueue(i)) if i < app.chat.queue.len() => {
@@ -3033,76 +3055,72 @@ fn send(app: &mut FigApp, ctx: &egui::Context) {
         // Typed while the agent works: it goes when the turn is over.
         app.chat.queue.push(text);
         app.chat.draft.clear();
-        app.chat.retry = None;
         return;
     }
     if app.chat.worker.is_none() && !app.chat.start_worker(ctx) {
-        app.chat.retry = None;
         return;
     }
-    let retry = app.chat.retry.take();
     let mut layers: Vec<LayerRef> = app.chat.selection.iter().map(|(l, _)| l.clone()).filter(|l| !app.chat.excluded.contains(&l.id)).collect();
     for (l, _) in std::mem::take(&mut app.chat.mentioned) {
         if !layers.iter().any(|x| x.id == l.id) {
             layers.push(l);
         }
     }
-    // Try again repeats the request as it went: its instructions, skills and images, not what the
-    // composer holds now.
-    let (hidden, skill_names, image_names, images) = match retry {
-        Some(r) => (r.hidden, r.skills, r.image_names, r.images),
-        None => {
-            let mut hidden = app.chat.hidden.take().unwrap_or_default();
-            let skill_names = std::mem::take(&mut app.chat.picked_skills);
-            for name in &skill_names {
-                if let Some(sk) = app.chat.skills.iter().find(|s| &s.name == name) {
-                    hidden.push_str(&format!("\n\n[Skill \"{}\": follow it for this request.]\n{}", sk.name, sk.body));
-                }
-            }
-            let attachments = std::mem::take(&mut app.chat.images);
-            let image_names: Vec<String> = attachments.iter().map(|a| a.name.clone()).collect();
-            let images: Vec<figcraft_agent::neutral::Image> = attachments.into_iter().map(|a| a.image).collect();
-            (hidden, skill_names, image_names, images)
+    let mut hidden = app.chat.hidden.take().unwrap_or_default();
+    let skills = std::mem::take(&mut app.chat.picked_skills);
+    for name in &skills {
+        if let Some(sk) = app.chat.skills.iter().find(|s| &s.name == name) {
+            hidden.push_str(&format!("\n\n[Skill \"{}\": follow it for this request.]\n{}", sk.name, sk.body));
         }
-    };
-    app.chat.last_sent = Some(SentRequest {
-        text: text.clone(),
-        hidden: hidden.clone(),
-        skills: skill_names.clone(),
-        image_names: image_names.clone(),
-        images: images.clone(),
-    });
-    let mut context = selection_context(app, &layers);
+    }
+    let attachments = std::mem::take(&mut app.chat.images);
+    let image_names: Vec<String> = attachments.iter().map(|a| a.name.clone()).collect();
+    let images: Vec<figcraft_agent::neutral::Image> = attachments.into_iter().map(|a| a.image).collect();
+    app.chat.draft.clear();
+    let variants = app.chat.agents.variants.clamp(1, 3);
+    let request = SentRequest { text, hidden, skills, layers, image_names, images, variants, conv: None, at: 0 };
+    dispatch_request(app, ctx, request);
+}
+
+/// Send one request as a new turn: the request typed in the composer, or one sent before (Try
+/// again), with its own layers, skills, images and variants.
+fn dispatch_request(app: &mut FigApp, ctx: &egui::Context, mut request: SentRequest) {
+    if app.chat.running || (app.chat.worker.is_none() && !app.chat.start_worker(ctx)) {
+        return;
+    }
+    let mut context = selection_context(app, &request.layers);
     for extra in [pages_context(app), design_system(app), skills_catalog(&mut app.chat)].into_iter().flatten() {
         context = Some(match context {
             Some(c) => format!("{extra}\n\n{c}"),
             None => extra,
         });
     }
-    app.chat.draft.clear();
     app.chat.error = None;
-    if !layers.is_empty() || !image_names.is_empty() || !skill_names.is_empty() {
-        app.chat.entries.push(Entry::Refs { layers, images: image_names, skills: skill_names });
+    if !request.layers.is_empty() || !request.image_names.is_empty() || !request.skills.is_empty() {
+        app.chat.entries.push(Entry::Refs { layers: request.layers.clone(), images: request.image_names.clone(), skills: request.skills.clone() });
     }
-    app.chat.entries.push(Entry::User(text.clone()));
+    request.conv = app.chat.conv();
+    request.at = app.chat.entries.len();
+    app.chat.entries.push(Entry::User(request.text.clone()));
     app.chat.entries.push(Entry::Assistant(String::new()));
     app.chat.running = true;
     app.chat.window = Some(app.windows.focused);
     app.chat.begin_turn(&app.session);
-    let variants = app.chat.agents.variants.clamp(1, 3);
-    let mut model_text = text;
-    if !hidden.trim().is_empty() {
+    let mut model_text = request.text.clone();
+    if !request.hidden.trim().is_empty() {
         model_text.push_str("\n\n");
-        model_text.push_str(hidden.trim());
+        model_text.push_str(request.hidden.trim());
     }
-    if variants > 1 {
-        model_text.push_str(&variant_instruction(variants));
+    if request.variants > 1 {
+        model_text.push_str(&variant_instruction(request.variants));
     }
+    let images = request.images.clone();
+    app.chat.last_sent = Some(request);
     let sent = app.chat.worker.as_ref().map(|w| w.send_turn_with(model_text, context, images));
     if let Some(Err(e)) = sent {
         app.chat.entries.push(Entry::Error(e));
         app.chat.running = false;
-        app.chat.turn_failed = true;
+        app.chat.queue_held = true;
     }
 }
 
@@ -3176,6 +3194,10 @@ fn is_paste_key(e: &egui::Event) -> bool {
 
 /// Attach the clipboard's image. `quiet`: a paste of text is no error.
 fn paste_image(app: &mut FigApp, ctx: &egui::Context, quiet: bool) {
+    // A control-channel gesture never reads the person's clipboard.
+    if app.control_synthetic {
+        return;
+    }
     match app.services.clipboard_get_png() {
         Some(bytes) => {
             let n = app.chat.images.len() + 1;

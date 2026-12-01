@@ -2,6 +2,8 @@
 //! blank line. Hand-written because the crate has no async runtime.
 
 use std::io::{BufRead, Read};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, sync_channel};
 
 /// The longest line read from a stream; a provider sending more without a newline is refused.
@@ -18,15 +20,21 @@ pub struct Event {
 
 pub struct Sse<R: BufRead> {
     reader: R,
+    /// Set when nobody reads the events any more: the reader gives up at its next line, keep-alive
+    /// comments included.
+    stop: Option<Arc<AtomicBool>>,
 }
 
 impl<R: BufRead> Sse<R> {
     pub fn new(reader: R) -> Self {
-        Self { reader }
+        Self { reader, stop: None }
     }
 
     /// One line, at most [`MAX_LINE`] long; `None` at the end of the stream.
     fn line(&mut self) -> Result<Option<String>, String> {
+        if self.stop.as_ref().is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Err("stopped".to_string());
+        }
         let mut bytes = Vec::new();
         let read =
             (&mut self.reader).take(MAX_LINE as u64 + 1).read_until(b'\n', &mut bytes).map_err(|e| format!("reading the stream failed: {e}"))?;
@@ -73,13 +81,29 @@ impl<R: BufRead> Sse<R> {
     }
 }
 
+/// The events of a stream read on its own thread. Dropping it tells the reader to stop: it gives up
+/// at its next line (a read already blocked ends at the connection's per-read time limit), and the
+/// response goes with it.
+pub struct Events {
+    rx: Receiver<Result<Event, String>>,
+    stop: Arc<AtomicBool>,
+}
+
+impl Drop for Events {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+    }
+}
+
 /// Read the stream's events on their own thread, so the caller can stop waiting at any moment
 /// (Stop) without depending on the network to answer. The thread ends at the end of the stream,
-/// on an error, or at its next event once the receiver is dropped.
-pub fn spawn_events(body: Box<dyn BufRead + Send>) -> Receiver<Result<Event, String>> {
+/// on an error, or once the [`Events`] are dropped.
+pub fn spawn_events(body: Box<dyn BufRead + Send>) -> Events {
     let (tx, rx) = sync_channel(64);
+    let stop = Arc::new(AtomicBool::new(false));
+    let reader_stop = stop.clone();
     let spawned = std::thread::Builder::new().name("figcraft-agent-sse".into()).spawn(move || {
-        let mut sse = Sse::new(body);
+        let mut sse = Sse { reader: body, stop: Some(reader_stop) };
         loop {
             match sse.next_event() {
                 Ok(Some(e)) => {
@@ -98,21 +122,20 @@ pub fn spawn_events(body: Box<dyn BufRead + Send>) -> Receiver<Result<Event, Str
     if let Err(e) = spawned {
         let (tx, rx) = sync_channel(1);
         let _ = tx.send(Err(format!("can't read the answer: {e}")));
-        return rx;
+        return Events { rx, stop };
     }
-    rx
+    Events { rx, stop }
 }
 
 /// The next event from [`spawn_events`], checking `cancel` while waiting: `Err("stopped")` when it
 /// is set, `Ok(None)` at the end of the stream.
-pub fn next(events: &Receiver<Result<Event, String>>, cancel: &std::sync::atomic::AtomicBool) -> Result<Option<Event>, String> {
-    use std::sync::atomic::Ordering;
+pub fn next(events: &Events, cancel: &AtomicBool) -> Result<Option<Event>, String> {
     use std::sync::mpsc::RecvTimeoutError;
     loop {
         if cancel.load(Ordering::Relaxed) {
             return Err("stopped".to_string());
         }
-        match events.recv_timeout(std::time::Duration::from_millis(100)) {
+        match events.rx.recv_timeout(std::time::Duration::from_millis(100)) {
             Ok(Ok(e)) => return Ok(Some(e)),
             Ok(Err(e)) => return Err(e),
             Err(RecvTimeoutError::Timeout) => {}
@@ -173,7 +196,31 @@ mod tests {
             }
         }
         let events = spawn_events(Box::new(std::io::BufReader::new(Silent)));
-        let cancel = std::sync::atomic::AtomicBool::new(true);
+        let cancel = AtomicBool::new(true);
         assert_eq!(next(&events, &cancel), Err("stopped".to_string()));
+    }
+
+    #[test]
+    fn a_dropped_reader_stops_even_on_keep_alive_comments() {
+        // An endless stream of keep-alive comments: no event ever ends.
+        struct KeepAlive(Arc<std::sync::atomic::AtomicUsize>);
+        impl std::io::Read for KeepAlive {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.0.fetch_add(1, Ordering::Relaxed);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+                let line = b": ping\n";
+                let n = line.len().min(buf.len());
+                buf[..n].copy_from_slice(&line[..n]);
+                Ok(n)
+            }
+        }
+        let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let events = spawn_events(Box::new(std::io::BufReader::with_capacity(8, KeepAlive(reads.clone()))));
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        drop(events);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        let after_stop = reads.load(Ordering::Relaxed);
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(reads.load(Ordering::Relaxed) <= after_stop + 1, "the reader stopped reading");
     }
 }

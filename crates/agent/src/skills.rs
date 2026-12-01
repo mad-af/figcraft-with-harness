@@ -284,6 +284,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let first = save(&dir, "Brand voice", "", "One", None).expect("saved");
         assert!(save(&dir, "Brand-voice", "", "Two", None).is_err(), "a different skill, the same file");
+        let kept = std::fs::read_to_string(&first).expect("still there");
+        assert_eq!(parse(&kept).map(|(n, _, b)| (n, b)), Some(("Brand voice".into(), "One".into())), "the first skill is untouched");
         save(&dir, "brand voice", "", "Edited", None).expect("the same skill saves again");
         save(&dir, "Brand voice", "", "Again", Some(&first)).expect("editing it in place");
         assert!(load(Some(&dir)).iter().any(|s| s.body == "Again"));

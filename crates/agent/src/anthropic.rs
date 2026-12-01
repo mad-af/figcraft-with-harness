@@ -6,7 +6,7 @@ use std::sync::atomic::AtomicBool;
 use serde_json::{Value, json};
 
 use crate::config::Provider;
-use crate::http::{Http, read_error};
+use crate::http::Http;
 use crate::neutral::{Block, Message, Role};
 use crate::{Invocation, Step};
 
@@ -104,10 +104,7 @@ pub fn stream(
     on_text: &mut dyn FnMut(&str),
     cancel: &AtomicBool,
 ) -> Result<Step, String> {
-    let reply = http.post(&provider.endpoint(), &headers(provider, session), &payload(provider, system, messages, tools))?;
-    if reply.status >= 400 {
-        return Err(read_error(reply.status, reply.body));
-    }
+    let reply = http.post_cancellable(&provider.endpoint(), &headers(provider, session), &payload(provider, system, messages, tools), cancel)?;
     let events = crate::sse::spawn_events(reply.body);
     let mut step = Step::default();
     let mut pending: BTreeMap<u64, Pending> = BTreeMap::new();

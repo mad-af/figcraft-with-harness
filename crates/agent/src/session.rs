@@ -164,14 +164,15 @@ impl Agent {
         } else if !images.is_empty() {
             message.blocks.push(Block::Text(format!("[{} attached image(s) left out: this model does not read images]", images.len())));
         }
+        // A request larger than the whole context window can't go, and leaves the conversation as
+        // it was.
+        if message_chars(&message) > self.budget() {
+            return Err("this request is too large for the model's context window; attach fewer or smaller images, or shorten it".into());
+        }
         self.messages.push(message);
         self.did_edit = false;
         self.reviewed = false;
         self.trim();
-        if self.messages.last().map(message_chars).unwrap_or(0) > self.budget() {
-            self.messages.pop();
-            return Err("this request is too large for the model's context window; attach fewer or smaller images, or shorten it".into());
-        }
 
         for _step in 0..MAX_STEPS {
             if cancel.load(Ordering::Relaxed) {
@@ -213,7 +214,8 @@ impl Agent {
                     }
                 }
                 out(ChatEvent::Usage(self.usage));
-                out(ChatEvent::Done { stopped: false });
+                // Stop pressed while the check of the result was about to start is still a stop.
+                out(ChatEvent::Done { stopped: cancel.load(Ordering::Relaxed) });
                 return Ok(());
             }
             let mut results = Vec::new();
@@ -340,15 +342,8 @@ impl Agent {
         let mut on_text = |t: &str| {
             out(ChatEvent::Text(t.to_string()));
         };
-        // A model that reads no images gets none, also from earlier in the conversation (a chat
-        // begun on another connection); the saved conversation keeps them.
-        let filtered;
-        let messages: &[Message] = if self.provider.vision {
-            &self.messages
-        } else {
-            filtered = without_images(&self.messages);
-            &filtered
-        };
+        let outbound = self.outbound()?;
+        let messages: &[Message] = &outbound;
         let result = match self.provider.kind {
             ApiKind::OpenAiCompletions => {
                 crate::openai::stream(&self.http, &self.provider, &self.system, messages, &self.tools, &self.session, &mut on_text, cancel)
@@ -375,7 +370,12 @@ impl Agent {
             text: format!("Not run: {reason}"),
             images: vec![],
         };
+        // Every way out ends the card the panel just opened.
+        let end_failed = |text: &str| {
+            out(ChatEvent::ToolEnd { id: call.id.clone(), name: call.name.clone(), ok: false, title: call.name.clone(), text: text.into() })
+        };
         if call.args.is_null() {
+            end_failed("Arguments were not valid JSON");
             return denied("the model sent arguments that are not valid JSON; try again".into());
         }
         if call.name == crate::brief::TOOL_NAME {
@@ -408,20 +408,20 @@ impl Agent {
         {
             let (tx, rx) = std::sync::mpsc::channel();
             out(ChatEvent::Permission { id: call.id.clone(), name: call.name.clone(), args: call.args.clone(), reason: reason.clone(), reply: tx });
-            let allowed = rx.recv_timeout(std::time::Duration::from_secs(600)).unwrap_or(false);
-            if !allowed {
-                let result = denied(format!("the user denied this action ({reason})"));
-                out(ChatEvent::ToolEnd {
-                    id: call.id.clone(),
-                    name: call.name.clone(),
-                    ok: false,
-                    title: call.name.clone(),
-                    text: "Denied by the user".into(),
-                });
-                return result;
+            match wait_for_allow(&rx, cancel) {
+                Allow::Yes => {}
+                Allow::No => {
+                    end_failed("Denied by the user");
+                    return denied(format!("the user denied this action ({reason})"));
+                }
+                Allow::Stopped => {
+                    end_failed("Stopped by the user");
+                    return denied("the user stopped the agent".into());
+                }
             }
         }
         if cancel.load(Ordering::Relaxed) {
+            end_failed("Stopped by the user");
             return denied("the user stopped the agent".into());
         }
         let result = figcraft_mcp::call_tool(&mut self.backend, &call.name, &call.args);
@@ -504,15 +504,50 @@ impl Agent {
 
     /// Shorten the oldest tool output when the conversation grows past what the model's context
     /// window takes, so a long session keeps its shape without resending megabytes.
+    /// Keep the saved conversation from growing without end. It is shortened only well past
+    /// what one request takes: each request is fitted to the model by [`outbound`](Self::outbound),
+    /// so the screenshots a text-only model can't use stay for a model that can.
     fn trim(&mut self) {
-        let budget = self.budget();
+        let budget = self.budget().saturating_mul(4);
         trim_messages(&mut self.messages, budget);
+    }
+
+    /// The conversation as the model gets it: without images for a model that reads none, its
+    /// oldest output shortened to fit the context window, and, when that is not enough, its oldest
+    /// exchanges left out (from a request of the person's, so every tool call keeps its result).
+    fn outbound(&self) -> Result<Vec<Message>, String> {
+        let budget = self.budget();
+        let mut messages = if self.provider.vision { self.messages.clone() } else { without_images(&self.messages) };
+        trim_messages(&mut messages, budget);
+        fit_messages(messages, budget)
+            .ok_or_else(|| "the conversation is too large for the model's context window; start a new chat or pick a model with a larger one".into())
     }
 
     /// Characters of conversation the model's context window takes, with room for the answer.
     fn budget(&self) -> usize {
         (self.provider.context_window as usize).saturating_mul(CHARS_PER_TOKEN).saturating_sub(24_000).clamp(60_000, 800_000)
     }
+}
+
+/// Leave out the oldest exchanges until `messages` fit `budget`. A cut is made only before a
+/// request of the person's (a user message with no tool results), so no tool call loses its
+/// result; `None` when even the last request and what followed it don't fit.
+fn fit_messages(messages: Vec<Message>, budget: usize) -> Option<Vec<Message>> {
+    let sizes: Vec<usize> = messages.iter().map(message_chars).collect();
+    let mut total: usize = sizes.iter().sum();
+    if total <= budget {
+        return Some(messages);
+    }
+    let starts_request = |m: &Message| m.role == Role::User && !m.blocks.iter().any(|b| matches!(b, Block::ToolResult { .. }));
+    for (i, size) in sizes.iter().enumerate() {
+        total -= size;
+        if i + 1 < messages.len() && starts_request(&messages[i + 1]) && total <= budget {
+            let mut kept = messages;
+            kept.drain(..=i);
+            return Some(kept);
+        }
+    }
+    None
 }
 
 /// The conversation without its images, for a model that reads none; each left-out image is named
@@ -580,6 +615,32 @@ struct ContextFile {
     cli_kind: Option<ApiKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     cli_session: Option<String>,
+}
+
+/// The person's answer to an Allow request.
+pub(crate) enum Allow {
+    Yes,
+    No,
+    /// Stop was pressed while the request waited.
+    Stopped,
+}
+
+/// Wait for the person's Allow, at most ten minutes, giving up at once when Stop is pressed (the
+/// panel may never show the request then, and the agent must not wait for it).
+pub(crate) fn wait_for_allow(rx: &std::sync::mpsc::Receiver<bool>, cancel: &AtomicBool) -> Allow {
+    use std::sync::mpsc::RecvTimeoutError;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(600);
+    while std::time::Instant::now() < deadline {
+        if cancel.load(Ordering::Relaxed) {
+            return Allow::Stopped;
+        }
+        match rx.recv_timeout(std::time::Duration::from_millis(100)) {
+            Ok(true) => return if cancel.load(Ordering::Relaxed) { Allow::Stopped } else { Allow::Yes },
+            Ok(false) | Err(RecvTimeoutError::Disconnected) => return Allow::No,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+    Allow::No
 }
 
 /// Whether a tool call can change what the canvas looks like (so a look at it is worth a review).
@@ -812,6 +873,29 @@ mod tests {
         trim_messages(&mut messages, 60_000);
         let total: usize = messages.iter().map(message_chars).sum();
         assert!(total <= 60_000, "fits the budget: {total}");
+    }
+
+    #[test]
+    fn the_oldest_exchanges_go_whole_when_shortening_is_not_enough() {
+        let request = |t: &str| Message::user_text(t.repeat(3_000));
+        let call = Message { role: Role::Assistant, blocks: vec![Block::ToolCall { id: "c".into(), name: "x".into(), args: json!({}) }] };
+        let result = Message {
+            role: Role::User,
+            blocks: vec![Block::ToolResult { id: "c".into(), name: "x".into(), ok: true, text: "y".repeat(3_000), images: vec![] }],
+        };
+        let messages = vec![request("a"), call.clone(), result.clone(), request("b"), call, result];
+        let all: usize = messages.iter().map(message_chars).sum();
+        let kept = fit_messages(messages, all - 1).expect("the last exchange fits");
+        assert_eq!(kept.len(), 3, "the first exchange went whole");
+        assert!(matches!(&kept[0].blocks[0], Block::Text(t) if t.starts_with('b')), "it starts at a request");
+        assert!(fit_messages(kept, 10).is_none(), "nothing left that fits");
+    }
+
+    #[test]
+    fn stop_ends_the_wait_for_allow() {
+        let (_tx, rx) = std::sync::mpsc::channel::<bool>();
+        let cancel = AtomicBool::new(true);
+        assert!(matches!(wait_for_allow(&rx, &cancel), Allow::Stopped));
     }
 
     #[test]

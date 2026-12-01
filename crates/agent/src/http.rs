@@ -2,6 +2,7 @@
 //! and `collab-net` already use).
 
 use std::io::{BufRead, BufReader};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
@@ -45,6 +46,35 @@ impl Http {
     /// POST JSON and stream the answer back.
     pub fn post(&self, url: &str, headers: &[(&str, String)], body: &Value) -> Result<Reply, String> {
         self.send(self.agent.post(url), headers, body)
+    }
+
+    /// [`post`](Self::post) on a worker thread, waiting for the answer's headers (and a failed
+    /// answer's message) while watching `cancel`: Stop returns `Err("stopped")` at once instead of
+    /// waiting for the network. A successful reply comes back with its body still to read.
+    pub fn post_cancellable(&self, url: &str, headers: &[(&str, String)], body: &Value, cancel: &AtomicBool) -> Result<Reply, String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let agent = self.agent.clone();
+        let (url, body) = (url.to_string(), body.clone());
+        let headers: Vec<(String, String)> = headers.iter().map(|(k, v)| (k.to_string(), v.clone())).collect();
+        std::thread::Builder::new()
+            .name("figcraft-agent-http".into())
+            .spawn(move || {
+                let http = Http { agent };
+                let named: Vec<(&str, String)> = headers.iter().map(|(k, v)| (k.as_str(), v.clone())).collect();
+                let reply = http.post(&url, &named, &body).and_then(|r| if r.status >= 400 { Err(read_error(r.status, r.body)) } else { Ok(r) });
+                let _ = tx.send(reply);
+            })
+            .map_err(|e| format!("can't start the request: {e}"))?;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                return Err("stopped".to_string());
+            }
+            match rx.recv_timeout(Duration::from_millis(100)) {
+                Ok(reply) => return reply,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Err("the request ended without an answer".into()),
+            }
+        }
     }
 
     /// GET JSON (model lists), with the response body read whole.
